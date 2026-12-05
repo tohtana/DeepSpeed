@@ -45,7 +45,7 @@ def _selection_file(content: str) -> tuple[Path, Path]:
 
 def _valid_env(path: Path, **overrides: str) -> dict[str, str]:
     values = {
-        "GITHUB_EVENT_NAME": "pull_request_target",
+        "GITHUB_EVENT_NAME": "merge_group",
         "DS_CI_REPOSITORY": "example/DeepSpeed",
         "DS_CI_SHA": "a" * 40,
         "DS_TEST_SELECTION_MODE": "all",
@@ -539,9 +539,8 @@ def test_controller_inputs_and_push_manual_fallback():
         assert requirements.transformers_ref == ""
         assert not any("Transformers" in command.label for command in torch_latest.build_remote_commands(requirements))
 
-        missing_pr = dict(fallback)
-        missing_pr["GITHUB_EVENT_NAME"] = "pull_request_target"
-        _expect_error(torch_latest.resolve_controller_inputs, missing_pr)
+        for event in ("pull_request", "pull_request_target"):
+            _expect_error(torch_latest.resolve_controller_inputs, dict(fallback, GITHUB_EVENT_NAME=event))
     finally:
         shutil.rmtree(root, ignore_errors=True)
 
@@ -1720,7 +1719,10 @@ def test_workflow_keeps_github_execution_trusted_and_preserves_modes():
     workflow = Path(torch_latest.__file__).resolve().parents[1] / ".github/workflows/modal-torch-latest.yml"
     text = workflow.read_text(encoding="utf-8")
     trusted_ref = "ref: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}"
-    assert text.count(trusted_ref) == 2
+    assert "pull_request_target" not in text
+    assert ("  pull_request:\n"
+            "    types: [opened, reopened, review_requested, ready_for_review, synchronize]\n"
+            "    branches:\n      - master") in text
     assert "ref: ${{ github.event.pull_request.head.sha" not in text
     assert "allow-unsafe-pr-checkout" not in text
     assert "Use base-branch CI scripts" not in text
@@ -1738,8 +1740,6 @@ def test_workflow_keeps_github_execution_trusted_and_preserves_modes():
     assert "refs/ci/base" in text
     assert "refs/" + "dev" + "ds" not in text
     assert text.count("modal-torch-latest-test-selection") == 2
-    assert "needs.collect-tests.outputs.mode != 'none'" in text
-    assert "needs.collect-tests.result != 'success'" in text
     assert 'python3 ci/torch_latest.py controller' in text
     assert 'python3 ci/torch_latest.py aws-controller' in text
     assert 'python3 ci/torch_latest.py cleanup-aws' in text
@@ -1756,8 +1756,8 @@ def test_workflow_keeps_github_execution_trusted_and_preserves_modes():
     assert "vars.AWS_MODAL_FALLBACK" not in text
     assert "infrastructure_smoke:" in text
     assert "default: false" in text
-    assert text.count("inputs.infrastructure_smoke == true") == 2
-    assert text.count("inputs.infrastructure_smoke != true") == 2
+    assert text.count(
+        "if: ${{ github.event_name == 'workflow_dispatch' && inputs.infrastructure_smoke == true }}") == 2
     assert "region: [us-east-1, us-east-2, us-west-2]" in text
     assert "fail-fast: false" in text
     assert 'python3 ci/torch_latest.py modal-infrastructure-smoke' in text
@@ -1768,11 +1768,24 @@ def test_workflow_keeps_github_execution_trusted_and_preserves_modes():
     deploy = text.split("\n  deploy:\n", 1)[1]
     collect = text.split("\n  collect-tests:\n", 1)[1].split("\n  deploy:\n", 1)[0]
     assert "id-token: write" in deploy
-    assert "id-token: write" not in collect
+    assert ": write" not in collect
+    assert "secrets." not in collect
+    assert trusted_ref in collect
+    assert "if: github.event_name == 'pull_request' || github.event_name == 'merge_group'" in collect
+    assert '[ "$EVENT_NAME" = "pull_request" ]' in collect
+    assert 'any(.labels[]; .name == "needs-gpu-test")' in collect
+    condition = deploy.split("    if:", 1)[1].split("    steps:", 1)[0]
+    assert " ".join(condition.split()) == (
+        ">- needs.collect-tests.result == 'success' && "
+        "(needs.collect-tests.outputs.mode == 'all' || needs.collect-tests.outputs.mode == 'subset') && "
+        "(github.event_name == 'schedule' || "
+        "(github.event_name == 'workflow_dispatch' && inputs.infrastructure_smoke != true) || "
+        "(github.event_name == 'merge_group' && needs.collect-tests.outputs.run_gpu == 'true'))")
     assert "CANDIDATE_ROOT" not in deploy
     assert "checkout-candidate" not in deploy
-    assert "pull_request.head.sha || github.sha" in deploy
-    assert "pull_request.head.repo.full_name || github.repository" in deploy
+    assert "pull_request" not in deploy
+    assert "ref: ${{ github.event.merge_group.base_sha || github.sha }}" in deploy
+    assert deploy.count("DS_CI_SHA: ${{ github.sha }}") == 2
     assert "MODAL_TOKEN_ID" in deploy
     assert "MODAL_TOKEN_SECRET" in deploy
     deploy_auth = deploy.split("- name: Configure AWS credentials for capacity fallback",
@@ -1782,6 +1795,40 @@ def test_workflow_keeps_github_execution_trusted_and_preserves_modes():
     assert "if: steps.modal.outputs.fallback == 'true'" in deploy_auth
     assert ("if: ${{ always() && steps.modal.outputs.fallback == 'true' && steps.aws-auth.outcome == 'success' }}"
             in deploy_cleanup)
+
+
+def test_required_check_reports_collection_and_expected_gpu_result():
+    workflow = Path(torch_latest.__file__).resolve().parents[1] / ".github/workflows/modal-torch-latest.yml"
+    text = workflow.read_text(encoding="utf-8")
+    assert text.count("name: modal-torch-latest / DeepSpeedAI CI") == 1
+    required = text.split("\n  required:\n", 1)[1].split("\n  deploy:\n", 1)[0]
+    assert "name: modal-torch-latest / DeepSpeedAI CI" in required
+    assert "needs: [collect-tests, deploy]" in required
+    assert ("if: ${{ always() && (github.event_name != 'workflow_dispatch' || "
+            "inputs.infrastructure_smoke != true) }}") in required
+    assert "permissions: {}" in required
+    assert "COLLECT: ${{ needs.collect-tests.result }}" in required
+    assert "MODE: ${{ needs.collect-tests.outputs.mode }}" in required
+    assert "RUN_GPU: ${{ needs.collect-tests.outputs.run_gpu }}" in required
+    assert "DEPLOY: ${{ needs.deploy.result }}" in required
+    script = textwrap.dedent(required.split("run: |\n", 1)[1])
+    for event, mode, opt_in, expected in (
+        ("pull_request", "subset", "", "skipped"),
+        ("pull_request", "none", "", "skipped"),
+        ("merge_group", "all", "false", "skipped"),
+        ("merge_group", "none", "true", "skipped"),
+        ("merge_group", "subset", "true", "success"),
+        ("schedule", "all", "", "success"),
+        ("workflow_dispatch", "all", "", "success"),
+        ("merge_group", "all", "", None),
+        ("pull_request", "", "", None),
+        ("schedule", "none", "", None),
+    ):
+        for collect in ("success", "failure", "cancelled", "skipped"):
+            for deploy in ("success", "failure", "cancelled", "skipped"):
+                env = dict(GITHUB_EVENT_NAME=event, MODE=mode, RUN_GPU=opt_in, COLLECT=collect, DEPLOY=deploy)
+                result = subprocess.run(["bash", "-e", "-c", script], env=env, capture_output=True)
+                assert (result.returncode == 0) == (collect == "success" and deploy == expected), env
 
 
 def test_launcher_source_has_no_local_packaging_or_shell_execution():
