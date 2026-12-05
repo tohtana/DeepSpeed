@@ -99,13 +99,10 @@ cat ci/.test_selection/test_list.txt
 python ci/tests_fetcher.py --base origin/master --explain
 ```
 
-> Note: plain PR events never start the `deploy` job (it stays skipped to
-> conserve GPU quota), and under `pull_request_target` GitHub runs the base branch's
-> CI scripts anyway. Merge queue runs also use trusted master for the CI scripts —
-> your merged tree is only fetched as the candidate under test — so changes to
-> `ci/*` take effect once **merged**; validate them before that via a
-> focused local checks; live execution starts from the trusted workflow after
-> the change is merged.
+> On a pull request, the required Modal check reports test selection without
+> starting a GPU job. PR and merge queue runs use the CI scripts from the
+> event's base commit. Test changes to those scripts on your branch with
+> `python ci/test_tests_fetcher.py` and `python ci/test_torch_latest.py`.
 
 ### Model Tests
 To execute model tests, first [install DeepSpeed](README.md#installation). The

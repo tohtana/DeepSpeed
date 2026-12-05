@@ -519,8 +519,8 @@ def resolve_controller_inputs(env: Mapping[str, str]) -> ControllerInputs:
     repository = env.get("DS_CI_REPOSITORY", "")
     sha = env.get("DS_CI_SHA", "")
     if not repository or not sha:
-        if event_name == "pull_request_target":
-            raise ValueError("pull_request_target requires explicit PR repository and SHA metadata")
+        if event_name in {"pull_request", "pull_request_target"}:
+            raise ValueError(f"{event_name} requires explicit PR repository and SHA metadata")
         repository = repository or env.get("GITHUB_REPOSITORY", "")
         sha = sha or env.get("GITHUB_SHA", "")
     repository = validate_repository(repository)

@@ -27,11 +27,9 @@ should be watched.
   paths by default; `ci/.test_selection/` is one. Added `include-hidden-files:
   true` so `deploy`'s download doesn't fail.
 
-> Reminder: under `pull_request_target`, `deploy` restores `ci/` from the base
-> branch, so changes under `ci/*` (the fetcher included) only take effect once
-> **merged**. To validate the live behavior before merge, trigger via a
-> `pull_request`-based run or the `modal` CLI.
-
+> This record describes the initial implementation. See the
+> [current security model](TEST_SELECTION.md#security-model) for PR and
+> merge queue behavior.
 
 ## What was built
 

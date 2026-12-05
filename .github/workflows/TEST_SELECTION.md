@@ -51,12 +51,9 @@ workflows from one config — see [Adding a workflow](#add-a-new-workflow).
 
 ## Why
 
-`modal-torch-latest` is a **Required** check, so it must report a status on every
-PR — which means we can't use GitHub's path filters (`on.<event>.paths`) to skip
-it, because a skipped Required job blocks merges. Instead, the job always runs but
-*selects* what to test: a docs-only PR resolves to "no impacted tests" and exits
-fast (still green), while a PR touching a leaf module runs only the tests that
-import it.
+Every PR to `master` needs the `modal-torch-latest / DeepSpeedAI CI` check.
+A workflow-level path filter could leave that check pending. Instead, the
+workflow previews the selection on every PR, including docs-only changes.
 
 The design is a small, self-contained take on HuggingFace `transformers`'
 `utils/tests_fetcher.py`.
@@ -121,7 +118,7 @@ without installing DeepSpeed or PyTorch.
 
 | File | Role |
 | --- | --- |
-| `.github/workflows/modal-torch-latest.yml` | The workflow: a no-secret `collect-tests` job gating a trusted `deploy` controller job. |
+| `.github/workflows/modal-torch-latest.yml` | Selects tests, gates GPU execution and reports the required status. |
 | `ci/tests_fetcher.py` | The selector. AST-parses the repo, builds an import graph, decides `all` / `subset` / `none`, writes the test-list file, emits a job summary. |
 | `ci/check_paths.py` | Defines documentation paths (`is_docs_path()`) for the selector and the `check-paths.yml` CPU/GPU workflow gate. |
 | `ci/test_tests_fetcher.py` | Self-tests for the selector and `ci/check_paths.py` (pure stdlib; run in `collect-tests` and, on the PR's own code, in the formatting workflow). |
@@ -131,7 +128,7 @@ without installing DeepSpeed or PyTorch.
 ### Job flow
 
 ```
-           pull_request_target / merge_group / schedule / ordinary dispatch
+              pull_request / merge_group / schedule / ordinary dispatch
                                   │
                     ┌─────────────┴─────────────┐
                     │        collect-tests       │   (no secrets)
@@ -146,7 +143,7 @@ without installing DeepSpeed or PyTorch.
                                   ▼
                     ┌────────────────────────────┐
                     │           deploy            │   (trusted controller only)
-                    │  if mode != none            │
+                    │  eligible GPU events only    │
                     │  checkout exact base SHA    │
                     │  validate mode/list + SHA   │
                     │  try one L40S:2 Sandbox     │
@@ -160,7 +157,12 @@ without installing DeepSpeed or PyTorch.
                     └────────────────────────────┘
 ```
 
-A manual dispatch with `infrastructure_smoke=true` takes a separate path:
+The read-only `required` job reports `modal-torch-latest / DeepSpeedAI CI`
+after `collect-tests` and `deploy` finish. Selection must succeed. If the
+event and selection call for GPU tests, `deploy` must also succeed. A failed
+or cancelled dependency or an unexpected skip fails the check.
+
+Manual infrastructure smoke runs use separate jobs.
 
 ```text
                   workflow_dispatch (infrastructure_smoke=true)
@@ -182,12 +184,11 @@ Required check.
 
 `mode` controls the selected test scope:
 
-- **`none`** → `deploy` is skipped. The Required status is still satisfied (a
-  skipped dependent job counts as success here).
+- **`none`** → No GPU tests are required.
 - **`subset`** → an eligible `deploy` runs pytest on exactly the impacted files.
 - **`all`** → an eligible `deploy` runs the whole scope (`tests/unit/v1`).
 
-Independent of `mode`, `deploy` is skipped on `pull_request_target` runs and on
+Independent of `mode`, `deploy` is skipped on `pull_request` runs and on
 merge-group runs whose entry PR lacks the exact `needs-gpu-test` label. The
 `collect-tests` summary still previews the selected scope. The backend executes
 for opted-in `merge_group` entries (the merged tree, gating the merge),
@@ -419,13 +420,14 @@ tests.
 
 ## Security model
 
-The workflow triggers on **`pull_request_target`**, so it runs in the base repo's
-context and the `deploy` controller can authenticate to Modal or, only for the
-capacity fallback, assume its AWS role. The trust boundary is:
+The `pull_request` workflow runs for `opened`, `reopened`, `review_requested`,
+`ready_for_review` and `synchronize` on PRs to `master`. GitHub's fork
+approval rules apply. The only jobs eligible to run on a PR are read-only,
+even if selection fails.
 
-- Both jobs check out only the exact trusted base SHA (or the exact
-  push/manual SHA), with persisted credentials, LFS, and submodules disabled.
-  They never use the fork head with `actions/checkout`.
+- For PRs and merge groups, `actions/checkout` uses the event's exact base
+  SHA. Scheduled and manual runs use the workflow SHA. Persisted credentials,
+  LFS and submodules are disabled.
 - `collect-tests` holds **no repository secrets**. Trusted base code fetches the
   public head and base repositories at their exact event SHAs, disables
   credentials, hooks, submodules, and LFS smudging, and rejects checkout
@@ -439,9 +441,9 @@ capacity fallback, assume its AWS role. The trust boundary is:
   options or traversal paths, and are passed after pytest's `--` separator.
 - `deploy` runs only the trusted controller. Candidate metadata is restricted
   to a public `owner/repository` and full 40-hex SHA; event values enter Python
-  through environment variables, not workflow shell interpolation. GitHub's
-  OIDC permission is scoped to this job and AWS credentials are requested only
-  after the Modal controller returns its dedicated startup-capacity result.
+  through environment variables, not workflow shell interpolation. Only `deploy` and
+  the manual AWS smoke job have OIDC write permission. In `deploy`, only
+  a Modal startup-capacity failure triggers the AWS credential request.
 - The controller role ARN and opaque regional fallback JSON are stored as
   masked repository secrets. The controller logs region and ordinal location
   transitions, but never the launch-template, subnet, bucket, instance, or SSM
@@ -469,30 +471,16 @@ capacity fallback, assume its AWS role. The trust boundary is:
   GitHub, package indexes, PyTorch wheels, and optionally Transformers. Those
   services do not have stable CIDRs suitable for the SDK's CIDR allowlist, so
   the containment control is the absence of secrets, identities, and mounts.
-- The `pull_request_target` trigger types are `review_requested`,
-  `ready_for_review`, and `synchronize`. Because `synchronize` re-runs on every
-  push to an open PR (not just on a maintainer action), the maintainer review is a
-  mitigation, **not** the trust boundary. Exact trusted base code plus backend
-  isolation is the primary protection.
 
-**`merge_group` runs are a separate trust context.** GitHub runs a queued
-entry's workflows from the merge-group commit — the PR's merged tree — so the
-workflow YAML itself is candidate-controlled. The jobs restore the repo's
-invariant by resolving every GitHub-side checkout to the trusted base revision
-(`merge_group.base_sha`): the selector and controller come from master there,
-and the merged candidate enters only as
-validated git data (fetched by exact SHA into a separate root) or inside the
-no-secret execution backend. The residual exposure — a queued PR rewriting the
-workflow YAML itself to echo secrets — is inherent to GitHub's merge queue;
-review PRs that touch `.github/workflows/*` with that in mind.
+GitHub reads the workflow YAML from the PR merge commit or the merge-group
+commit. A change to that YAML can change the job guards and checkout refs.
+Review workflow changes before approving a fork run or queueing a PR. The
+queue's GPU job can access cloud credentials.
 
-> **Consequence:** changes to `ci/*` (including `tests_fetcher.py` itself) take
-> effect under `pull_request_target` only after they're **merged**. A PR that
-> changes this launcher cannot prove its new PR-triggered end-to-end path by
-> running itself. Before merge, use pure-stdlib/unit/static validation and, only
-> when separately authorized credentials are available, a direct backend smoke.
-> Do not describe mock coverage as live provider evidence.
-
+> The selector and controller scripts come from
+> `pull_request.base.sha` or `merge_group.base_sha`. Changes to those scripts
+> take effect when they reach the base branch. Run the focused tests on the
+> changed scripts before merging.
 
 ## Failure modes & guarantees
 
@@ -502,8 +490,7 @@ The selector is built to **fail safe — to `all`, never to `none`**:
   unexpected exception** in the selector → it falls back to the full suite (the
   top-level handler in `main()` logs the traceback and sets `mode=all`).
 - Checkout, selector self-test, list validation, write, or upload failures make
-  `collect-tests` fail. `deploy` then enters its explicit failure guard, so a
-  broken collector cannot pass the Required check.
+  `collect-tests` fail. The required check fails without starting `deploy`.
 - The only way to run *fewer* tests is a clean, well-understood narrow decision;
   every uncertain case widens to everything.
 - Missing or invalid repository/SHA metadata, an inconsistent mode/list pair,
@@ -551,9 +538,7 @@ The exact event commits did not provide a usable merge-base. The collector
 fetches the exact head and base SHAs into fixed refs; verify both event commits
 are still publicly reachable. Do not replace this with a moving branch fallback.
 
-**Why didn't this PR exercise its new `pull_request_target` controller?**
-GitHub intentionally runs that event's workflow from the trusted base. The new
-controller becomes the trusted code only after merge; before then, rely on the
-focused static/unit evidence described in the security model. (The merge-queue
-run *does* use the PR's merged controller, so `ci/*` changes are first
-exercised live there.)
+**Why didn't this PR exercise my selector or controller changes?**
+PRs preview the selection with the base selector. Even an opted-in queue
+entry uses the base controller. Run `python3 ci/test_tests_fetcher.py` and
+`python3 ci/test_torch_latest.py` on your branch to test the changed scripts.

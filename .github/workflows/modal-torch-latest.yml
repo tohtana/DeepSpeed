@@ -1,19 +1,7 @@
 name: modal-torch-latest
 
-# This Required workflow selects tests on a no-secret GitHub runner, then tests
-# the exact candidate SHA inside a no-secret Modal Sandbox. If that Sandbox
-# cannot start within its bounded acquisition window, the same trusted
-# controller makes one bounded G7.12 Spot acquisition pass across the
-# configured AWS regions. Under
-# pull_request_target, every GitHub-side checkout and Python entrypoint comes
-# from the trusted base commit; merge queue runs resolve that trusted base from
-# merge_group.base_sha. A GPU backend runs only for opted-in merge queue
-# entries, the nightly scheduled full run, and manual runs, so plain PR events
-# never spend GPU quota. Master receives no direct pushes, and the merge queue
-# evaluates every entry before landing, so there is no push trigger. Cross-entry
-# interaction regressions are covered by the
-# nightly full suite, which feeds regression triage
-# (.github/workflows/nightly-triage.yml). See .github/workflows/TEST_SELECTION.md.
+# Master receives no direct pushes. The merge queue checks each entry, and
+# nightly-triage.yml tracks regressions across entries. See TEST_SELECTION.md.
 
 on:
   workflow_dispatch:
@@ -52,7 +40,7 @@ on:
   schedule:
     - cron: '0 10 * * *'
 
-  pull_request_target:
+  pull_request:
     types: [opened, reopened, review_requested, ready_for_review, synchronize]
     branches:
       - master
@@ -246,7 +234,7 @@ jobs:
           echo "Merge queue entry PR #$pull_number: needs-gpu-test=$run_gpu"
 
       - name: Fetch candidate tree as data
-        if: github.event_name == 'pull_request_target' || github.event_name == 'merge_group'
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         env:
           HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -270,7 +258,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           CANDIDATE_ROOT: ${{ runner.temp }}/deepspeed-candidate
         run: |
-          if [ "$EVENT_NAME" = "pull_request_target" ] || [ "$EVENT_NAME" = "merge_group" ]; then
+          if [ "$EVENT_NAME" = "pull_request" ] || [ "$EVENT_NAME" = "merge_group" ]; then
             python3 ci/tests_fetcher.py \
               --workflow modal-torch-latest \
               --repo-root "$CANDIDATE_ROOT" \
@@ -298,35 +286,60 @@ jobs:
           include-hidden-files: true
           retention-days: 3
 
-  deploy:
+  required:
     name: modal-torch-latest / DeepSpeedAI CI
+    needs: [collect-tests, deploy]
+    if: ${{ always() && (github.event_name != 'workflow_dispatch' || inputs.infrastructure_smoke != true) }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Check test selection and GPU result
+        env:
+          COLLECT: ${{ needs.collect-tests.result }}
+          MODE: ${{ needs.collect-tests.outputs.mode }}
+          RUN_GPU: ${{ needs.collect-tests.outputs.run_gpu }}
+          DEPLOY: ${{ needs.deploy.result }}
+        run: |
+          echo "collect-tests=$COLLECT mode=$MODE run_gpu=$RUN_GPU deploy=$DEPLOY"
+          [[ "$COLLECT" == success && "$MODE" =~ ^(all|subset|none)$ ]] || exit 1
+          expected=success
+          case "$GITHUB_EVENT_NAME" in
+            pull_request) expected=skipped ;;
+            merge_group)
+              [[ "$RUN_GPU" == true || "$RUN_GPU" == false ]] || exit 1
+              if [[ "$RUN_GPU" == false || "$MODE" == none ]]; then
+                expected=skipped
+              fi
+              ;;
+            schedule|workflow_dispatch) [[ "$MODE" == all ]] || exit 1 ;;
+            *) exit 1 ;;
+          esac
+          if [[ "$DEPLOY" != "$expected" ]]; then
+            echo "::error::Expected GPU job result $expected, got $DEPLOY"
+            exit 1
+          fi
+
+  deploy:
+    name: modal-torch-latest / GPU tests
     runs-on: ubuntu-latest
     timeout-minutes: 180
     permissions:
       contents: read
       id-token: write
     needs: collect-tests
-
-    # Preserve the Required check on failures and no-test selections. A selector
-    # failure enters this job and fails explicitly; mode=none skips GPU execution.
-    # Merge queue GPU execution is opt-in through the entry PR's exact label.
-    # pull_request_target runs skip the backend entirely (a skipped dependent
-    # job still satisfies the Required check), so the tests gate the merge queue
-    # entry instead of every PR update.
-    if: ${{ (github.event_name != 'workflow_dispatch' || inputs.infrastructure_smoke != true) && !cancelled() && (needs.collect-tests.result != 'success' || (needs.collect-tests.outputs.mode != 'none' && github.event_name != 'pull_request_target' && (github.event_name != 'merge_group' || needs.collect-tests.outputs.run_gpu == 'true'))) }}
+    if: >-
+      needs.collect-tests.result == 'success' &&
+      (needs.collect-tests.outputs.mode == 'all' || needs.collect-tests.outputs.mode == 'subset') &&
+      (github.event_name == 'schedule' ||
+       (github.event_name == 'workflow_dispatch' && inputs.infrastructure_smoke != true) ||
+       (github.event_name == 'merge_group' && needs.collect-tests.outputs.run_gpu == 'true'))
     steps:
-      - name: Fail if collection failed
-        if: needs.collect-tests.result != 'success'
-        run: |
-          echo "::error::GPU opt-in evaluation or test selection failed; inspect the collect-tests job"
-          exit 1
-
       - name: Checkout trusted controller code
         uses: actions/checkout@v7
         with:
           # Trusted base revision for every event: the merge-group commit is
           # only ever fetched by exact SHA inside the isolated backend.
-          ref: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}
+          ref: ${{ github.event.merge_group.base_sha || github.sha }}
           fetch-depth: 1
           persist-credentials: false
           lfs: false
@@ -352,9 +365,9 @@ jobs:
       - name: Try tests in isolated Modal Sandbox
         id: modal
         env:
-          DS_CI_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
-          DS_CI_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          DS_CI_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || '' }}
+          DS_CI_REPOSITORY: ${{ github.repository }}
+          DS_CI_SHA: ${{ github.sha }}
+          DS_CI_BASE_SHA: ${{ github.event.merge_group.base_sha || '' }}
           DS_TEST_SELECTION_MODE: ${{ needs.collect-tests.outputs.mode }}
           DS_TEST_LIST_FILE: ci/.test_selection/test_list.txt
           MODAL_TORCH_PRESET: ${{ github.event.inputs.torch_preset || '2.10.0-cuda12.8' }}
@@ -418,9 +431,9 @@ jobs:
       - name: Run tests on AWS capacity fallback
         if: steps.modal.outputs.fallback == 'true'
         env:
-          DS_CI_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
-          DS_CI_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          DS_CI_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || '' }}
+          DS_CI_REPOSITORY: ${{ github.repository }}
+          DS_CI_SHA: ${{ github.sha }}
+          DS_CI_BASE_SHA: ${{ github.event.merge_group.base_sha || '' }}
           DS_TEST_SELECTION_MODE: ${{ needs.collect-tests.outputs.mode }}
           DS_TEST_LIST_FILE: ci/.test_selection/test_list.txt
           MODAL_TORCH_PRESET: ${{ github.event.inputs.torch_preset || '2.10.0-cuda12.8' }}

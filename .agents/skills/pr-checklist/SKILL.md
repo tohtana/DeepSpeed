@@ -369,13 +369,14 @@ The selector traces static imports. If your change is reached only dynamically â
 plugin/registry lookup, JIT op builds, injection at `deepspeed.initialize()` time â€” the relevant
 tests will not be selected unless there is a `DYNAMIC_EDGES` entry in `ci/tests_fetcher.py`. Adding
 such a code path means checking whether `DYNAMIC_EDGES` needs an entry. Use `[test all]` in a commit
-message to force the full suite when in doubt. Note that the Modal workflows run under
-`pull_request_target`, which deliberately executes the trusted base copy of `ci/*`, so a PR that
-changes the selector or launcher cannot prove its new end-to-end path by running itself. The
+message to select the full suite when in doubt. The Modal workflow previews the selection on
+`pull_request` and gates GPU execution on `merge_group` with the `needs-gpu-test` label.
+Both events use the base revision of the CI scripts. Test selector and controller changes
+on the PR branch before merging. The
 `formatting` workflow runs `ci/test_tests_fetcher.py` from the PR's own tree, so put selector
 changes under test there; beyond that, validate with static checks and, only where separately
 authorized Modal credentials are available, a direct Modal smoke run. Do not describe mock coverage
-as live CI evidence (see the "Consequence" note in `TEST_SELECTION.md`).
+as live CI evidence (see the security model in `TEST_SELECTION.md`).
 
 Add or update a workflow when new tests need resources no current workflow provides. Where CI cannot
 exercise the changed path at all, document the missing coverage, the resource constraint, and the
