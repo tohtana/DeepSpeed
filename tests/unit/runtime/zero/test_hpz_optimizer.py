@@ -3,7 +3,7 @@
 
 # DeepSpeed Team
 
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from datetime import timedelta
 import math
 import os
@@ -16,10 +16,14 @@ import torch
 import deepspeed
 from deepspeed import comm as dist
 from deepspeed.accelerator import get_accelerator
+from deepspeed.checkpoint.constants import LOSS_SCALER
 from deepspeed.ops.adam import FusedAdam
-from deepspeed.utils import safe_get_full_fp32_param, safe_get_local_fp32_param
+from deepspeed.runtime.fp16.loss_scaler import DynamicLossScaler
+from deepspeed.runtime.zero.config import DeepSpeedZeroConfig
+from deepspeed.runtime.zero.stage3 import OPTIMIZER_REPLICA_LANES
+from deepspeed.utils import safe_get_full_fp32_param, safe_get_full_optimizer_state, safe_get_local_fp32_param
 from deepspeed.utils.zero_to_fp32 import get_fp32_state_dict_from_zero_checkpoint
-from unit.common import get_master_port
+from unit.common import DistributedTest, get_master_port
 
 
 def _hpz_config(enabled):
@@ -38,7 +42,7 @@ def _hpz_config(enabled):
         },
     }
     if enabled:
-        config["zero_optimization"]["zero_hpz_optimizer_sharding"] = True
+        config["zero_optimization"]["zero_optimizer_replicas"] = 2
     return config
 
 
@@ -158,6 +162,70 @@ def _overflow_step(engine, rank):
     assert not engine.was_step_applied()
 
 
+def _record_step_order(engine, order):
+    optimizer = engine.optimizer
+    gather_lanes = optimizer._gather_hpz_optimizer_lanes
+    optimizer_step = optimizer._optimizer_step
+
+    def record_gather(primary):
+        order.append("gather")
+        return gather_lanes(primary)
+
+    def record_update(*args, **kwargs):
+        order.append("update")
+        return optimizer_step(*args, **kwargs)
+
+    return patch.multiple(optimizer, _gather_hpz_optimizer_lanes=record_gather, _optimizer_step=record_update)
+
+
+def _forbid_collectives():
+    stack = ExitStack()
+    for name in ("allgather_fn", "all_gather", "all_gather_into_tensor", "all_reduce", "broadcast", "barrier",
+                 "reduce_scatter_tensor", "send", "recv"):
+        stack.enter_context(patch.object(dist, name, side_effect=AssertionError(f"{name} called during restore")))
+    return stack
+
+
+def _replica_state_path(checkpoint_dir, rank):
+    return os.path.join(checkpoint_dir, f"replica_lanes_{rank}.pt")
+
+
+def _replica_lane_bits(state):
+    payload = [_bits(master) for master in state["fp32_flat_groups"]]
+    for adam in state["optimizer_state_dict"]["state"].values():
+        payload.extend((_bits(adam["exp_avg"]), _bits(adam["exp_avg_sq"]), _step_bits(adam["step"])))
+    return payload
+
+
+def _restore_from_replica_peer(rank, checkpoint_dir, saved, losses):
+    own = torch.load(_replica_state_path(checkpoint_dir, rank), weights_only=False)
+    peer = torch.load(_replica_state_path(checkpoint_dir, (rank + 2) % 4), weights_only=False)
+    assert own[OPTIMIZER_REPLICA_LANES] and _replica_lane_bits(own) == _replica_lane_bits(peer)
+
+    fresh = _new_engine(rank, enabled=True, zero_init=False, fused=False)
+    state_dict_list = [None] * 4
+    state_dict_list[rank] = peer
+    with pytest.raises(RuntimeError, match="load_from_fp32_weights"):
+        fresh.optimizer.load_state_dict(state_dict_list, load_from_fp32_weights=False)
+    state_dict_list[rank] = torch.load(_replica_state_path(checkpoint_dir, (rank + 1) % 4), weights_only=False)
+    with pytest.raises(RuntimeError, match="replica group"):
+        fresh.optimizer.load_state_dict(state_dict_list)
+    state_dict_list[rank] = peer
+    # A dynamic scaler at scale 1 changes on every step without changing the numerics.
+    peer[LOSS_SCALER] = DynamicLossScaler(1, 1000, 1, 1, False)
+    peer_scaler = vars(peer[LOSS_SCALER]).copy()
+    peer_bits = _replica_lane_bits(peer)
+    with _forbid_collectives():
+        fresh.optimizer.load_state_dict(state_dict_list)
+    assert _resident_state(fresh, fresh.optimizer.optimizer, rank) == saved[0]
+    assert _local_state(fresh) == saved[0]
+    assert _train_step(fresh, rank, 1) == losses
+    assert _replica_lane_bits(peer) == peer_bits
+    assert vars(fresh.optimizer.loss_scaler) != peer_scaler and vars(peer[LOSS_SCALER]) == peer_scaler
+    assert _resident_state(fresh, fresh.optimizer.optimizer, rank) == saved[1]
+    fresh.destroy()
+
+
 def _checkpoint_metadata(engine):
     groups = [{k: v for k, v in group.items() if k != "params"} for group in engine.optimizer.optimizer.param_groups]
     return (engine.global_steps, engine.global_samples, engine.skipped_steps, groups,
@@ -180,6 +248,9 @@ def _check_load_options(rank, checkpoint_dir, saved):
 
 def _resave_without_optimizer_sharding(rank, checkpoint_dir, saved):
     ordinary = _new_engine(rank, enabled=False, zero_init=False, fused=False)
+    replica_states = [torch.load(_replica_state_path(checkpoint_dir, rank), weights_only=False)] * 4
+    with pytest.raises(RuntimeError, match="zero_optimizer_replicas"):
+        ordinary.optimizer.load_state_dict(replica_states)
     _, client_state = ordinary.load_checkpoint(checkpoint_dir)
     for master, (replicas, *bits, step) in zip(ordinary.optimizer.fp32_partitioned_groups_flat, saved):
         state = ordinary.optimizer.optimizer.state[master]
@@ -245,8 +316,11 @@ def _hpz_rank(rank, port, conn, enabled, zero_init, fused, checkpoint_dir):
 
     states = []
     for step in range(2):
-        uninterrupted_losses = _train_step(engine, rank, step, gather=record_gather)
+        order = []
+        with _record_step_order(engine, order) if enabled else nullcontext():
+            uninterrupted_losses = _train_step(engine, rank, step, gather=record_gather)
         if enabled:
+            assert order == ["gather", "gather", "update", "update"], order
             resident = _resident_state(engine, engine.optimizer.optimizer, rank)
             assert _local_state(engine) == resident
             states.append(resident)
@@ -256,12 +330,15 @@ def _hpz_rank(rank, port, conn, enabled, zero_init, fused, checkpoint_dir):
                     assert _local_state(engine) == resident
                 saved_metadata = _checkpoint_metadata(engine)
                 engine.save_checkpoint(checkpoint_dir, tag="first", client_state={"epoch": 7})
+                replica_state = engine.optimizer._rigid_state_dict(replica_lanes=True)
+                torch.save(replica_state, _replica_state_path(checkpoint_dir, rank))
     if enabled:
         _assert_model_writeback(engine.module.weights)
         engine.destroy()
         if not fused and not zero_init:
             _check_load_options(rank, checkpoint_dir, states[0])
             _resave_without_optimizer_sharding(rank, checkpoint_dir, states[0])
+            _restore_from_replica_peer(rank, checkpoint_dir, states, uninterrupted_losses)
         engine = _new_engine(rank, enabled, zero_init, fused, frozen_value=4.0)
         for group in engine.optimizer.optimizer.param_groups:
             group["lr"] = 0.5
@@ -383,3 +460,116 @@ def test_hpz_adam_recovery(enabled, zero_init, fused, tmp_path):
                 process.kill()
             process.join(10)
             conn.close()
+
+
+def _replica_engine(rank, hpz_size, replicas, zero_init=False):
+    config = _hpz_config(enabled=False)
+    config["zero_optimization"]["zero_hpz_partition_size"] = hpz_size
+    if replicas > 1:
+        config["zero_optimization"]["zero_optimizer_replicas"] = replicas
+    with deepspeed.zero.Init(config_dict_or_path=config) if zero_init else nullcontext():
+        model = _HpZModel(rank)
+    optimizer = torch.optim.AdamW(_adam_param_groups(model), lr=0.01, weight_decay=0.01, foreach=False, fused=False)
+    engine, _, _, _ = deepspeed.initialize(model=model, optimizer=optimizer, config=config)
+    return engine
+
+
+def _replica_state(engine, replicas):
+    payload = []
+    for param in engine.module.weights:
+        shard = engine.optimizer.get_local_hpz_adam_state(param)
+        assert shard.fp32_master.shape == (replicas, math.ceil(param.ds_numel / 4))
+        payload.append((tuple(shard.replica_ranks), _bits(shard.fp32_master), _bits(shard.exp_avg),
+                        _bits(shard.exp_avg_sq), _step_bits(shard.step)))
+    return payload
+
+
+class TestOptimizerReplicas(DistributedTest):
+    world_size = 4
+
+    # hpZ 8 on four ranks is clamped to the world size, as plain hpZ does.
+    @pytest.mark.parametrize(
+        "hpz_size,replicas,zero_init", [(1, 2, False), (1, 4, False), (2, 4, False), (1, 2, True), (8, 2, False)],
+        ids=["no-hpz-2-copies", "no-hpz-4-copies", "hpz-2-4-copies", "no-hpz-2-copies-zero-init", "hpz-8-2-copies"])
+    def test_replica_count_independent_of_hpz(self, hpz_size, replicas, zero_init):
+        if not get_accelerator().is_bf16_supported():
+            pytest.skip("requires BF16 model weights")
+        rank = dist.get_rank()
+        baseline = _replica_engine(rank, hpz_size, replicas=1, zero_init=zero_init)
+        replicated = _replica_engine(rank, hpz_size, replicas, zero_init=zero_init)
+        stride = self.world_size // replicas
+        assert replicated.optimizer._hpz_replica_ranks == tuple(range(rank % stride, self.world_size, stride))
+        lane_states = [None] * self.world_size
+        for step in range(2):
+            losses = _train_step(replicated, rank, step)
+            assert losses == _train_step(baseline, rank, step)
+            if step == 0:
+                dist.all_gather_object(lane_states, replicated.optimizer._rigid_state_dict(replica_lanes=True))
+
+        for param, reference in zip(replicated.module.weights, baseline.module.weights):
+            torch.testing.assert_close(safe_get_full_fp32_param(param), safe_get_full_fp32_param(reference))
+            for key in ("exp_avg", "exp_avg_sq"):
+                torch.testing.assert_close(safe_get_full_optimizer_state(param, key),
+                                           safe_get_full_optimizer_state(reference, key))
+        local = _replica_state(replicated, replicas)
+        states = [None] * self.world_size
+        dist.all_gather_object(states, local)
+        for peer in replicated.optimizer._hpz_replica_ranks:
+            assert states[peer] == local
+
+        # A fresh rank restores from a peer's lane state without collectives, then matches the next step.
+        peer = next(other for other in replicated.optimizer._hpz_replica_ranks if other != rank)
+        fresh = _replica_engine(rank, hpz_size, replicas, zero_init=zero_init)
+        state_dict_list = [None] * self.world_size
+        outsiders = [other for other in range(self.world_size) if other not in replicated.optimizer._hpz_replica_ranks]
+        if outsiders:
+            state_dict_list[rank] = lane_states[outsiders[0]]
+            with pytest.raises(RuntimeError, match="replica group"):
+                fresh.optimizer.load_state_dict(state_dict_list)
+        state_dict_list[rank] = lane_states[peer]
+        with _forbid_collectives():
+            fresh.optimizer.load_state_dict(state_dict_list)
+        assert _train_step(fresh, rank, 1) == losses
+        assert _replica_state(fresh, replicas) == local
+
+    def test_checkpoint_loads_with_another_replica_count(self, tmpdir):
+        if not get_accelerator().is_bf16_supported():
+            pytest.skip("requires BF16 model weights")
+        rank = dist.get_rank()
+        saved = _replica_engine(rank, hpz_size=1, replicas=2)
+        _train_step(saved, rank, 0)
+        saved.save_checkpoint(str(tmpdir))
+        loaded = _replica_engine(rank, hpz_size=2, replicas=4)
+        loaded.load_checkpoint(str(tmpdir))
+        assert _train_step(loaded, rank, 1) == _train_step(saved, rank, 1)
+        for param, reference in zip(loaded.module.weights, saved.module.weights):
+            torch.testing.assert_close(safe_get_full_fp32_param(param), safe_get_full_fp32_param(reference))
+            for key in ("exp_avg", "exp_avg_sq"):
+                torch.testing.assert_close(safe_get_full_optimizer_state(param, key),
+                                           safe_get_full_optimizer_state(reference, key))
+
+    def test_replica_count_must_divide_world_size(self):
+        with pytest.raises(ValueError, match="must divide the world size"):
+            _replica_engine(dist.get_rank(), hpz_size=1, replicas=3)
+
+
+@pytest.mark.parametrize("zero_config", [
+    {
+        "stage": 2,
+        "zero_optimizer_replicas": 2
+    },
+    {
+        "stage": 3,
+        "zero_optimizer_replicas": 0
+    },
+    {
+        "stage": 3,
+        "zero_optimizer_replicas": 2,
+        "offload_optimizer": {
+            "device": "cpu"
+        }
+    },
+])
+def test_optimizer_replicas_rejects_invalid_config(zero_config):
+    with pytest.raises(ValueError):
+        DeepSpeedZeroConfig(**zero_config)
