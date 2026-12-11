@@ -101,7 +101,9 @@ with Adam or AdamW to keep two copies of every optimizer shard.
 Rank 0 shares its FP32 master and Adam shard with rank 2. Rank 1 shares its shard
 with rank 3. ZeRO-3 uses gradients from all four ranks for each update. The
 optimizer uses twice the per-rank master and Adam storage of ordinary ZeRO-3 in
-this example.
+this example. During the optimizer step, each rank also holds the gathered FP32
+gradients of all its sub-groups at once, a buffer as large as its FP32 master,
+so `sub_group_size` no longer bounds that peak.
 
 The number of copies does not depend on the hpZ subgroup size, and hpZ is
 optional. With 64 ranks on 8-GPU nodes, `"zero_hpz_partition_size": 8` and

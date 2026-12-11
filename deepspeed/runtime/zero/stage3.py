@@ -8,6 +8,7 @@ import gc
 import collections
 import itertools
 import re
+import copy
 from typing import Deque, Dict, Set, List, Container, Optional, NamedTuple, Union
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -65,6 +66,8 @@ OPTIMIZER_STEP_TIMER = 'optimizer_step'
 PARTIAL_OFFLOAD_NO_BIAS_CORRECTION = ("offload_optimizer.ratio < 1 steps the sub-groups kept on the device with torch "
                                       "Adam, which always applies bias correction; bias_correction=False is not "
                                       "supported.")
+
+OPTIMIZER_REPLICA_LANES = 'optimizer_replica_lanes'
 
 
 class HpZAdamState(NamedTuple):
@@ -901,6 +904,15 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
                 primary.narrow(0, offset + valid, width - valid).zero_()
             offset += width
         return self._gather_hpz_optimizer_lanes(primary.float())
+
+    def _gather_hpz_grads(self):
+        # Gather before any update, so a gather failure seen before the first update leaves replicas at the old step.
+        # On asynchronous backends such as NCCL the host may see the failure only after the updates are queued.
+        self._hpz_gathered_grads = {}
+        for sub_group_id in range(len(self.fp16_groups)):
+            local = self.flatten(self.averaged_gradients[sub_group_id]).to(
+                self.fp32_partitioned_groups_flat[sub_group_id].dtype)
+            self._hpz_gathered_grads[sub_group_id] = self._gather_hpz_optimizer_lanes(local)
 
     def invalidate_secondary_tensor(self):
         for fpg in self.fp16_groups:
@@ -3048,11 +3060,11 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
     def _prepare_fp32_grad_for_sub_group(self, sub_group_id):
         partition_id = dist.get_rank(group=self._get_sub_group_process_group(sub_group_id))
 
-        single_grad_partition = self.flatten(self.averaged_gradients[sub_group_id]).to(
-            self.fp32_partitioned_groups_flat[sub_group_id].dtype)
-
         if self.zero_hpz_optimizer_sharding:
-            single_grad_partition = self._gather_hpz_optimizer_lanes(single_grad_partition)
+            single_grad_partition = self._hpz_gathered_grads.pop(sub_group_id)
+        else:
+            single_grad_partition = self.flatten(self.averaged_gradients[sub_group_id]).to(
+                self.fp32_partitioned_groups_flat[sub_group_id].dtype)
 
         assert single_grad_partition.numel() == self.fp32_partitioned_groups_flat[sub_group_id].numel(), \
             "averaged gradients have different number of elements that partition size {} {} {} {}".format(
@@ -3337,6 +3349,11 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
             if is_invalid_grad_norm(scaled_global_grad_norm):
                 self.overflow = True
 
+        if self.zero_hpz_optimizer_sharding and not self.overflow:
+            # Gather before the loss scaler advances, so a failed gather leaves the scaler at the old step too.
+            self._hpz_adam_step_complete = False
+            self._gather_hpz_grads()
+
         if self._loss_scale_update_and_overflow_cleanup():
             if self.swap_optimizer:
                 self.optimizer_swapper.log_timers()
@@ -3354,9 +3371,6 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
             # The epilogue has copied all gradients into the partition buffers. Clear the
             # model gradients once, rather than visiting every parameter for each sub-group.
             self.zero_grad(set_to_none=True)
-
-        if self.zero_hpz_optimizer_sharding:
-            self._hpz_adam_step_complete = False
 
         #update parameters one sub group at a time
         for sub_group_id, group in enumerate(self.fp16_groups):
@@ -3391,11 +3405,12 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
 
         self.timers(OPTIMIZER_STEP_TIMER).stop()
 
-        self._post_step(timer_names)
         if self.zero_hpz_optimizer_sharding:
+            # The optimizer state is complete here; _post_step only regathers persistent parameters.
             if self._hpz_adam_step_event is not None:
                 self._hpz_adam_step_event.record()
             self._hpz_adam_step_complete = True
+        self._post_step(timer_names)
 
         # warn user about caching allocator flushes
         memory_stats = get_accelerator().memory_stats()
@@ -3969,7 +3984,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
             })
         return metadata if has_autoep_expert_group else None
 
-    def _rigid_state_dict(self):
+    def _rigid_state_dict(self, replica_lanes=False):
         state_dict = {}
         state_dict[ZERO_STAGE] = ZeroStageEnum.weights
         state_dict[LOSS_SCALER] = self.loss_scaler
@@ -3992,7 +4007,11 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         state_dict[FP32_FLAT_GROUPS] = self.fp32_partitioned_groups_flat
         self._clear_fp32_optimizer_param_groups()
 
-        if self.zero_hpz_optimizer_sharding:
+        if self.zero_hpz_optimizer_sharding and replica_lanes:
+            # Keep every lane, so column peers return identical states and either can restore the other locally.
+            # The marker records the replica group. The tensors are live, so copy them before the next step.
+            state_dict[OPTIMIZER_REPLICA_LANES] = self._hpz_replica_ranks
+        elif self.zero_hpz_optimizer_sharding:
             # torch.save serializes a view's entire backing storage. Give each rank its own compact tensors.
             def checkpoint_partition(tensor):
                 return self._hpz_primary_lane(tensor).to(device="cpu", copy=True)
@@ -4188,11 +4207,23 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
                     self.optimizer.state[p][key] = saved
 
     def _rigid_load_state_dict(self, state_dict, load_optimizer_states=True, load_from_fp32_weights=True):
+        if state_dict.get(OPTIMIZER_REPLICA_LANES) and not self.zero_hpz_optimizer_sharding:
+            raise RuntimeError("This state holds replica lanes; load it with zero_optimizer_replicas > 1.")
+        if state_dict.get(OPTIMIZER_REPLICA_LANES) and not load_from_fp32_weights:
+            raise RuntimeError("Replica-lane states can only be loaded with load_from_fp32_weights=True.")
+        saved_replica_ranks = state_dict.get(OPTIMIZER_REPLICA_LANES)
+        if saved_replica_ranks and tuple(saved_replica_ranks) != self._hpz_replica_ranks:
+            raise RuntimeError(f"This state belongs to replica group {tuple(saved_replica_ranks)}, "
+                               f"not to this rank's replica group {self._hpz_replica_ranks}.")
         # I think it should actually be ok to reload the optimizer before the model.
         if load_optimizer_states:
             if self.zero_hpz_optimizer_sharding:
                 self._validate_hpz_adam_groups(state_dict[OPTIMIZER_STATE_DICT]['param_groups'])
-            self.loss_scaler = state_dict[LOSS_SCALER]
+            loss_scaler = state_dict[LOSS_SCALER]
+            if saved_replica_ranks:
+                # Copy it like the optimizer tensors: a dynamic scaler changes every step, and the state may be reused.
+                loss_scaler = copy.deepcopy(loss_scaler)
+            self.loss_scaler = loss_scaler
             self.dynamic_loss_scale = state_dict['dynamic_loss_scale']
             self.overflow = state_dict['overflow']
         saved_partition_groups = state_dict.get('ds_zero_partition_groups')
@@ -4224,7 +4255,8 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         local_masters = self.fp32_partitioned_groups_flat
         if self.zero_hpz_optimizer_sharding:
             local_masters = [self._hpz_primary_lane(p) for p in local_masters]
-        for curr_param, saved_param in zip(local_masters, state_dict[FP32_FLAT_GROUPS]):
+        restore_targets = self.fp32_partitioned_groups_flat if saved_replica_ranks else local_masters
+        for curr_param, saved_param in zip(restore_targets, state_dict[FP32_FLAT_GROUPS]):
             curr_param.data.copy_(saved_param.data)
 
         # restore fp16 partitions from fp32
@@ -4245,15 +4277,19 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
             for master, weights in zip(local_masters, self.fp16_partitioned_groups_flat):
                 master.data.copy_(weights.data)
 
-    def _restore_hpz_optimizer_lanes(self, load_optimizer_states):
+    def _restore_hpz_optimizer_lanes(self, load_optimizer_states, gather=True):
         completed = load_optimizer_states
         for master in self.fp32_partitioned_groups_flat:
-            master.data.copy_(self._gather_hpz_optimizer_lanes(self._hpz_primary_lane(master)))
+            if gather:
+                master.data.copy_(self._gather_hpz_optimizer_lanes(self._hpz_primary_lane(master)))
             if load_optimizer_states:
                 state = self.optimizer.state.get(master, {})
                 for key, value in state.items():
-                    if key != 'step':
+                    if gather and key != 'step':
                         state[key] = self._gather_hpz_optimizer_lanes(value)
+                    elif not gather and torch.is_tensor(value):
+                        # Do not alias the caller's state, which may be loaded again for a later restore.
+                        state[key] = value.clone()
                 completed = completed and 'step' in state
         if completed and self._hpz_adam_step_event is not None:
             self._hpz_adam_step_event.record()
@@ -4303,6 +4339,8 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         else:
             if self.zero_hpz_optimizer_sharding:
                 self._hpz_adam_step_complete = False
+            own_state = state_dict_list[dist.get_rank(group=self.dp_process_group)]
+            has_replica_lanes = own_state.get(OPTIMIZER_REPLICA_LANES)
             self._rigid_load_state_dict(state_dict_list[dist.get_rank(group=self.dp_process_group)],
                                         load_optimizer_states=load_optimizer_states,
                                         load_from_fp32_weights=load_from_fp32_weights)
@@ -4323,7 +4361,11 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
 
             if self.zero_hpz_optimizer_sharding:
                 # Release the next serial reader before waiting for its partition.
-                self._restore_hpz_optimizer_lanes(load_optimizer_states)
+                # A replica-lane state already holds every lane, so it skips the column allgather.
+                self._restore_hpz_optimizer_lanes(load_optimizer_states, gather=not has_replica_lanes)
+                if has_replica_lanes:
+                    # A local load skips checkpoint_event_epilogue's collectives, so drop the stale hpZ copies here.
+                    self.invalidate_secondary_tensor()
             if len(self.persistent_parameters) > 0:
                 self.persistent_parameters[0].partition(self.persistent_parameters)
                 # self.persistent_parameters[0].all_gather(self.persistent_parameters) # this will be done in checkpoint_event_epilogue() so remove it to prevent double all_gather
