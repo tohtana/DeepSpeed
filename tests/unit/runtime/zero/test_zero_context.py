@@ -3,6 +3,7 @@
 
 # DeepSpeed Team
 
+import copy
 from types import SimpleNamespace
 
 import torch
@@ -35,6 +36,45 @@ def test_available_parameter_access_registers_only_external_dependencies(monkeyp
     assert owner.weight.dtype == parameter.dtype
     external_parameters = dict(consumer.ds_external_parameters())
     assert external_parameters == ({id(parameter): parameter} if external_access else {})
+
+
+class TestLateExternalParameter(DistributedTest):
+    world_size = 2
+
+    def test(self):
+
+        class Model(torch.nn.Sequential):
+
+            def forward(self, x):
+                if x.dtype == torch.float16:
+                    x = x.to(self[1].weight.dtype)
+                return super().forward(x).square().mean()
+
+        torch.manual_seed(42)
+        model = Model(torch.nn.Linear(4, 4, bias=False), torch.nn.Linear(4, 4, bias=False))
+        reference = copy.deepcopy(model).to(get_accelerator().current_device_name())
+        reference_optimizer = torch.optim.AdamW(reference.parameters())
+        config = {"train_micro_batch_size_per_gpu": 2, "zero_optimization": {"stage": 3}, "gradient_clipping": 0}
+        optimizer = torch.optim.AdamW(model.parameters())
+        engine, _, _, _ = deepspeed.initialize(model=model, optimizer=optimizer, config=config)
+
+        steps_before_external_access = 2
+        for step in range(6):
+            dtype = torch.float32 if step < steps_before_external_access else torch.float16
+            x = torch.ones(2, 4, dtype=dtype, device=engine.device)
+            expected = reference(x)
+            loss = engine(x)
+            torch.testing.assert_close(loss, expected)
+            expected.backward()
+            reference_optimizer.step()
+            reference_optimizer.zero_grad()
+            engine.backward(loss)
+            engine.step()
+
+        with deepspeed.zero.GatheredParameters(list(model.parameters())):
+            for actual, expected in zip(model.parameters(), reference.parameters()):
+                torch.testing.assert_close(actual, expected)
+        engine.destroy()
 
 
 # Test that no sub-class or super-class is missed
