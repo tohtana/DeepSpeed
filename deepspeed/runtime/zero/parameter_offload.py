@@ -74,7 +74,8 @@ class ZeROOrderedDict(OrderedDict):
         if hasattr(param, "ds_status") and is_eager_forward:
             from deepspeed.compile.z3_eager_fallback import get_active_z3_eager_fallback, is_dynamo_guard_evaluation
             fallback = get_active_z3_eager_fallback()
-            if fallback is None and FWD_MODULE_STACK[-1] is not self._parent_module:
+            if (fallback is None and FWD_MODULE_STACK[-1] is not self._parent_module
+                    and getattr(param, "ds_z3_leaf_module", None) is not FWD_MODULE_STACK[-1]):
                 # Discover external dependencies independently of their current residency.
                 register_external_parameter(FWD_MODULE_STACK[-1], param)
             if (fallback is not None and param.ds_status == ZeroParamStatus.AVAILABLE
